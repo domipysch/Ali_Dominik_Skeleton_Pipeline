@@ -266,9 +266,39 @@ async def pick_file(start=None, suffixes=(".ims",), title="Choose a file", folde
     return result
 
 
-def confirm(message, ok="Delete", color="negative"):
+async def run_io(function, *args):
+    """Run a slow file operation (copying) without blocking the GUI."""
+    from nicegui import run
+    return await run.io_bound(function, *args)
+
+
+async def confirm_ilp_crops(ilp):
+    """Before importing an .ilp: say which crops (the images it was trained on) are copied with it. True: go on."""
+    from .ilastik_project import references
+    try:
+        refs = references(ilp)
+    except OSError as error:
+        ui.notify(f"Cannot read {Path(ilp).name}: {error}", type="negative")
+        return False
+    found = list(dict.fromkeys(str(r.file) for r in refs if r.exists))
+    missing = list(dict.fromkeys(str(r.file) for r in refs if not r.exists))
+    if not refs:
+        return True
+    lines = []
+    if found:
+        lines.append(f"This will also copy the {len(found)} referenced crop{'s' if len(found) != 1 else ''}:\n")
+        lines += [f"- `{path}`" for path in found]
+    if missing:
+        lines.append(f"\n{len(missing)} referenced crop{'s' if len(missing) != 1 else ''} cannot be found and "
+                     "will not be copied (ilastik will ask for them when the project is opened):\n")
+        lines += [f"- `{path}`" for path in missing]
+    return await confirm("\n".join(lines), ok="OK", color="primary", width=820)
+
+
+def confirm(message, ok="Delete", color="negative", width=460):
     """Awaitable yes/no dialog."""
-    with ui.dialog() as dialog, ui.card().classes("dialog-card w-[460px] max-w-full"):
+    with ui.dialog() as dialog, ui.card().classes(f"dialog-card w-[{width}px] break-words") \
+            .style("max-width: 95vw"):
         with ui.row().classes("items-start gap-4 no-wrap"):
             with ui.element("div").classes("empty-icon shrink-0 m-0 bg-rose-50 text-rose-600"
                                            if color == "negative" else "empty-icon shrink-0 m-0"):
@@ -831,14 +861,19 @@ def manual_run_card(run, on_change):
 
                 ui.button(icon="folder_open", on_click=browse).props("flat round color=grey-7").tooltip("Browse")
 
-                def import_ilp():
+                async def import_ilp():
+                    from .ilastik_project import copy_project
                     source = Path(ilp.value.strip().strip('"'))
                     if not source.is_file() or source.suffix != ".ilp":
                         ui.notify(f"Not an .ilp file: {source}", type="negative")
                         return
-                    shutil.copy2(source, run.path / "project.ilp")
-                    run.update(imported_from=str(source))
-                    ui.notify("Copied into the run folder as project.ilp", type="positive")
+                    if not await confirm_ilp_crops(source):
+                        return
+                    copied, missing = await run_io(copy_project, source, run.path)
+                    run.update(imported_from=str(source), imported_crops=[str(s) for s, _ in copied])
+                    ui.notify(f"Copied into the run folder as project.ilp, with {len(copied)} crop"
+                              f"{'s' if len(copied) != 1 else ''}"
+                              + (f" ({len(missing)} not found)" if missing else ""), type="positive")
 
                 ui.button("Import", on_click=import_ilp).props("outline color=grey-8").classes("h-10")
             for param in step.results:

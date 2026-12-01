@@ -119,6 +119,71 @@ def test_skipped_channel(project, tmp_path):
     assert [c["index"] for c in sample.channels] == [0, 1]
 
 
+def make_ilp(path, entries):
+    """A minimal ilastik project: entries = [(filePath, relative?, location)], one lane each."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as f:
+        for i, (text, relative, location) in enumerate(entries):
+            group = f.create_group(f"Input Data/infos/lane{i:04d}/Raw Data")
+            group["filePath"] = text
+            group["__class__"] = "RelativeFilesystemDatasetInfo" if relative else "FilesystemDatasetInfo"
+            group["location"] = location
+        f["PixelClassification/ClassifierForests/x"] = 1
+    return path
+
+
+def test_ilastik_project_with_its_crops(sample, tmp_path):
+    """An imported .ilp brings the crops it was trained on; the copy refers to them relative to itself."""
+    from orchestrator.ilastik_project import copy_project, references
+    from orchestrator.importer import Item, import_branch
+    old, elsewhere = tmp_path / "old", tmp_path / "elsewhere"
+    for folder in (old, elsewhere):
+        folder.mkdir()
+        (folder / "crop_0.h5").write_bytes(folder.name.encode())          # same name, other content
+    ilp = make_ilp(old / "MyProject.ilp", [
+        ("crop_0.h5\\data", True, "FileSystem"),                         # next to the .ilp
+        (f"{(elsewhere / 'crop_0.h5').as_posix()}/data", False, "FileSystem"),
+        ("X:/gone/crop_9.h5/data", False, "FileSystem"),                  # not reachable
+        ("inside", False, "ProjectInternal")])                            # stored in the project: nothing to copy
+    refs = references(ilp)
+    assert [(r.file.name, r.relative, r.exists, r.internal) for r in refs] == [
+        ("crop_0.h5", True, True, "data"), ("crop_0.h5", False, True, "data"), ("crop_9.h5", False, False, "data")]
+
+    copied, missing = copy_project(ilp, tmp_path / "run")
+    assert [t.name for _, t in copied] == ["crop_0.h5", "crop_0_2.h5"]
+    assert (tmp_path / "run" / "crop_0_2.h5").read_bytes() == b"elsewhere"
+    assert [m.file.name for m in missing] == ["crop_9.h5"]
+    again = references(tmp_path / "run" / "project.ilp")
+    assert [(r.text, r.relative, r.exists) for r in again] == [
+        ("crop_0.h5/data", True, True), ("crop_0_2.h5/data", True, True), ("X:/gone/crop_9.h5/data", False, False)]
+    with h5py.File(tmp_path / "run" / "project.ilp") as f:
+        assert f["PixelClassification/ClassifierForests/x"][()] == 1        # the rest is untouched
+
+    # Through the import (moving: the .ilp goes, its crops stay where they were)
+    crops = branch_to(sample, "crops_training")
+    made = import_branch(sample, 0, [Item("ilastik_training", ilp)], move=True)
+    run = made[0]
+    assert {p.name for p in run.path.iterdir()} == {"project.ilp", "crop_0.h5", "crop_0_2.h5", "run.json"}
+    assert run.data["imported_crops"] == [str(old / "crop_0.h5"), str(elsewhere / "crop_0.h5")]
+    assert not ilp.exists() and (old / "crop_0.h5").exists()
+
+
+def test_viewing_crops_tissue_fraction(sample):
+    """The crops for choosing thresholds take the minimum tissue fraction too (passed to the script, in the name)."""
+    gaussian = branch_to(sample, "gaussian")
+    step = STEPS["crops_viewing"]
+    params = expand_params(step, {"n_crops": "5", "filetype": "tif", "min_tissue_fraction": "0.6",
+                                  "crop_z": "200", "crop_y": "500", "crop_x": "500"})[0]
+    assert params["min_tissue_fraction"] == 0.6
+    run = create_run(sample, step, params, chosen_first(sample, step, gaussian), 0, gaussian)
+    command = run.data["command"]
+    assert command[command.index("--min-tissue-fraction") + 1] == "0.6"
+    assert run.id == "001_n5_t0.6"
+    with pytest.raises(ValueError):
+        expand_params(step, {"n_crops": "5", "filetype": "tif", "min_tissue_fraction": "1.5",
+                             "crop_z": "1", "crop_y": "1", "crop_x": "1"})
+
+
 def test_rename_sample(project, sample, tmp_path):
     """Renaming a sample renames its folder; runs refer to each other relative to it, so the branch stays intact."""
     lcc = branch_to(sample, "lcc")

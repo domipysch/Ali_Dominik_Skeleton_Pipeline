@@ -9,7 +9,7 @@ from .jobs import STARTING, JobQueue, progress
 from .steps import (STEP_INDEX, STEP_LIST, branches, chain, create_run, input_options, is_skipped, next_steps,
                     same_run, skip_run)
 from .store import ACTIVE, CANCELLED, DONE, FAILED, OPEN, QUEUED, RUNNING, format_duration, git_commit
-from .widgets import (STATUS_TEXT, Ctx, NewRunForm, confirm, instructions_md, log_view, manual_run_card, open_folder,
+from .widgets import (STATUS_TEXT, Ctx, NewRunForm, confirm, confirm_ilp_crops, instructions_md, log_view, manual_run_card, open_folder,
                       pick_file, run_dialog, run_where, runs_table, short_time, status_pill)
 
 
@@ -189,7 +189,8 @@ def samples_page():
         def refresh():
             rows = []
             for sample in Ctx.project.samples():
-                for channel in sample.channels:
+                # Within a sample: alphabetically by structure (then by channel number)
+                for channel in sorted(sample.channels, key=lambda c: ((c.get("structure") or "").lower(), c["index"])):
                     rows.append(channel_row(sample, channel["index"]))
             table.rows = add_spans(rows, [c["name"] for c in columns])
             table.update()
@@ -536,6 +537,10 @@ def import_dialog():
             problems = check(sample, channel, chosen)
             if problems:
                 ui.notify("\n".join(problems), type="negative", multi_line=True)
+                return
+            # An ilastik project brings the crops it was trained on: say which, before anything is copied
+            training = next((i for i in chosen if i.step == "ilastik_training" and i.source), None)
+            if training is not None and not await confirm_ilp_crops(training.source):
                 return
 
             def progress(done, total):

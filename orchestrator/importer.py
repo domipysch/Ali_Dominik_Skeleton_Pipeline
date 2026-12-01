@@ -9,6 +9,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .ilastik_project import copy_project
 from .ims import COPY_CHUNK, FREE_SPACE_MARGIN, format_bytes
 from .steps import STEP_INDEX, STEPS, input_options, make_context
 from .store import DONE, now
@@ -121,7 +122,7 @@ def import_branch(sample, channel, items, move=False, progress=None):
         if total + FREE_SPACE_MARGIN > free:
             raise ValueError(f"Not enough space: {format_bytes(total)} to copy, {format_bytes(free)} free")
 
-    made, moved = [], []
+    made, moved, remove_after = [], [], []
     done = 0
     try:
         parent = None
@@ -152,6 +153,19 @@ def import_branch(sample, channel, items, move=False, progress=None):
                 data["imported_from"] = sources[0] if len(sources) == 1 else sources
             run = sample.new_run(channel, step.key, label or "imported", data)
             made.append(run)
+            if item.step == "ilastik_training" and plan[item.step]:
+                # The project with the crops it was trained on (always copied; with 'move', the .ilp itself is
+                # removed from where it was once everything is imported)
+                source = plan[item.step][0][0]
+                copied, _ = copy_project(source, run.path, TARGETS[item.step].name)
+                run.update(imported_crops=[str(s) for s, _ in copied])
+                if move:
+                    remove_after.append(source)
+                done += size_of(run.path / TARGETS[item.step].name)
+                if progress:
+                    progress(done, total)
+                parent = run
+                continue
             for source, name in plan[item.step]:
                 target = run.path / name
                 if move:
@@ -163,6 +177,8 @@ def import_branch(sample, channel, items, move=False, progress=None):
                 else:
                     done = copy_with_progress(source, target, done, total, progress)
             parent = run
+        for source in remove_after:
+            Path(source).unlink(missing_ok=True)
         return made
     except BaseException:
         for target, source in reversed(moved):

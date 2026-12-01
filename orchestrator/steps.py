@@ -233,6 +233,12 @@ def crops_command(filetype):
 CROP_DEFAULT = (200, 500, 500)      # the default of 02_generate_crops.py --crop-shape (z, y, x)
 
 
+def tissue_param():
+    """Minimum fraction of a crop inside the tissue mask (02_generate_crops.py --min-tissue-fraction)."""
+    return Param("min_tissue_fraction", "Min. tissue fraction (0-1)", "float", 0.9, min=0, max=1,
+                 help="A crop needs at least this fraction of its volume inside the tissue mask")
+
+
 def crop_params():
     """Size of each crop in voxels, z / y / x."""
     return [Param(f"crop_{axis}", f"Crop size {axis} (voxels)", "int", default, min=1, group="crop size",
@@ -352,8 +358,7 @@ STEP_LIST = [
         inputs=[Input("h5", "Volume", ["convert", "isotropic"], "*.h5", exclude="*_res_*"), ims_input],
         params=[Param("n_crops", "Number of crops", "int", 5, min=1, max=100),
                 Param("filetype", "File type", "choice", "h5", choices=["h5", "tif"]),
-                Param("min_tissue_fraction", "Min. tissue fraction (0-1)", "float", 0.9, min=0, max=1,
-                      help="A crop needs at least this fraction of its volume inside the tissue mask"),
+                tissue_param(),
                 *crop_params()],
         outputs=["crops/meta.json"],
         command=crops_command("h5"),
@@ -403,10 +408,11 @@ STEP_LIST = [
         inputs=[Input("h5", "Smoothed map", ["gaussian"], "smoothed.h5"), ims_input],
         params=[Param("n_crops", "Number of crops", "int", 5, min=1, max=100),
                 Param("filetype", "File type", "choice", "tif", choices=["tif", "h5"]),
+                tissue_param(),
                 *crop_params()],
         outputs=["crops/meta.json"],
         command=crops_command("tif"),
-        label=crops_label,
+        label=lambda ctx: crops_label(ctx, tissue=True),
     ),
     # Choosing the thresholds (viewing the crops in Imaris) is not a step of its own: the values are entered here.
     # The folders keep their numbers (08_threshold, ...) so that existing projects stay readable.
