@@ -6,7 +6,7 @@ Every channel of a sample goes through the steps on its own. A run continues one
 its inputs are taken from that parent and the runs before it on the same branch.
 
 Script steps run one of the pipeline scripts with a command built from the inputs and parameters.
-Manual steps (ilastik training, choosing thresholds, Maskel) are done outside the pipeline: the GUI makes their run
+Manual steps (ilastik training) are done outside the pipeline: the GUI makes their run
 folder, shows instructions with the actual paths, and records the result (a file or values the user enters).
 """
 import itertools
@@ -25,7 +25,7 @@ from .store import CANCELLED, DONE, FAILED, REPO, SCRIPTS, Run, Sample
 class Param:
     name: str
     label: str
-    type: str = "float"         # int, float, str, choice
+    type: str = "float"         # int, float, str, choice, file (a path, with a browse button)
     default: Any = None
     help: str = ""
     min: float | None = None
@@ -34,13 +34,15 @@ class Param:
     sweep: bool = False         # several comma-separated values -> one run per value (all combinations)
     optional: bool = False
     group: str = ""             # parameters of the same group are shown together in one row of their own
+    suffixes: tuple = ()        # file: the file types the browse button lists, e.g. (".json",)
+    store: bool = True          # False: used while making the run (e.g. a file it copies), not kept in run.json
 
     def options(self):
         return self.choices() if callable(self.choices) else list(self.choices or [])
 
     def parse(self, text):
         """Text from the GUI -> list of values (one value unless sweep). Raises ValueError with a readable message."""
-        if self.type in ("str", "choice"):
+        if self.type in ("str", "choice", "file"):
             values = [text if text is not None else ""]
         else:
             parts = [p.strip() for p in str(text if text is not None else "").replace(";", ",").split(",")]
@@ -59,7 +61,7 @@ class Param:
             for v in values:
                 if (self.min is not None and v < self.min) or (self.max is not None and v > self.max):
                     raise ValueError(f"{self.label}: {v} is outside {self.min} .. {self.max}")
-        if not self.optional and self.type == "str" and not values[0]:
+        if not self.optional and self.type in ("str", "file") and not values[0]:
             raise ValueError(f"{self.label}: a value is needed")
         return values
 
@@ -116,10 +118,19 @@ class Step:
     once: bool = False              # one run per parent: nothing that changes the result can be set, so a second
                                     # run after the same parent would be the same
     coming_soon: bool = False       # shown in the pipeline, but cannot be started (or imported) yet
+    # What the run is made with beyond its stored parameters (e.g. the contents of a copied config): kept in run.json
+    # as "fingerprint", so that a run with the same parameters but another config is not taken for the same run
+    fingerprint: Callable[[Context], Any] | None = None
+    config_file: str | None = None  # a file in the run folder shown in the run's "Config" tab
 
     @property
     def manual(self):
         return self.kind == "manual"
+
+    def stored_params(self, params):
+        """The parameters kept in run.json (without those only used while making the run)."""
+        kept = {p.name for p in self.params if p.store}
+        return {name: value for name, value in params.items() if name in kept}
 
     def describe(self, run):
         """Short text for a run in tables: its parameters / results ('' if it has none)."""
@@ -156,8 +167,9 @@ def find_ilastik():
     return None
 
 
-def maskel_recipes():
-    return sorted(p.name for p in (REPO / "maskel_configs").glob("*.json"))
+def recipe_path(text):
+    """The recipe parameter (a path, maybe pasted with quotes) -> its file."""
+    return Path(str(text).strip().strip('"'))
 
 
 def code(path):
@@ -286,38 +298,130 @@ def ilastik_training_done(run):
         return f"No .ilp project in {run.path}"
 
 
-def maskel_prepare(ctx):
-    """Copy the recipe into the run folder, with the voxel size of the input filled in as spacing."""
-    recipe = json.loads((REPO / "maskel_configs" / ctx.params["recipe"]).read_text(encoding="utf-8"))
-    voxel = read_voxel_size(ctx.inputs["mask"])
+def maskel_source():
+    """Where the installed maskel comes from: 'git <url>@<commit>' for a git install, else its version."""
+    from importlib import metadata
+    try:
+        dist = metadata.distribution("maskel")
+    except metadata.PackageNotFoundError:
+        return None
+    direct = json.loads(dist.read_text("direct_url.json") or "{}")
+    vcs = direct.get("vcs_info")
+    if vcs:
+        return f"git {direct['url']}@{vcs['commit_id']} ({vcs.get('requested_revision', '')})"
+    return f"maskel {dist.version}" + (f" ({direct['url']})" if direct.get("url") else "")
+
+
+def branch_voxel_size(ctx, input_name="mask"):
+    """(voxel size, where it comes from) of an input: its own element_size_um, else that of the nearest .h5 of the
+    same shape earlier on the branch (runs imported from outside the GUI may lack it, e.g. an ilastik prediction
+    made by hand). (None, None) if there is none."""
+    path = ctx.inputs.get(input_name)
+    if path is None:
+        return None, None
+    voxel = read_voxel_size(path)
+    if voxel is not None:
+        return voxel, None
+    try:
+        with h5py.File(path, "r") as f:
+            shape = f["data"].shape
+    except (OSError, KeyError):
+        return None, None
+    for run in reversed(chain(ctx.parent)) if ctx.parent else []:
+        for candidate in sorted(run.path.glob("*.h5")):
+            try:
+                with h5py.File(candidate, "r") as f:
+                    data = f["data"]
+                    if data.shape == shape and "element_size_um" in data.attrs:
+                        voxel = [round(float(v), 4) for v in data.attrs["element_size_um"]]
+                        return voxel, candidate
+            except (OSError, KeyError):
+                continue
+    return None, None
+
+
+def maskel_recipe(ctx):
+    """The recipe the run uses: the chosen file, with the voxel size of the mask filled in as spacing."""
+    recipe = json.loads(recipe_path(ctx.params["recipe"]).read_text(encoding="utf-8"))
+    voxel, _ = branch_voxel_size(ctx)
     if voxel is not None:
         recipe["spacing"] = voxel
-    (ctx.run_dir / "maskel_recipe.json").write_text(json.dumps(recipe, indent=2), encoding="utf-8")
-    (ctx.run_dir / "output").mkdir(exist_ok=True)
+    return recipe
 
 
-def maskel_instructions(ctx):
-    mask = ctx.inputs.get("mask")
-    voxel = read_voxel_size(mask) if mask else None
-    spacing = (f"The spacing in the recipe was set to the voxel size of the mask, **{voxel} µm (z, y, x)**."
-               if voxel else "**The mask has no voxel size: set the spacing in the recipe by hand!**")
-    return f"""
-1. Open **napari** with the mask (button below), or drag it in:
-   {code(mask)}
-2. Open the **Maskel** plugin (Plugins → napari-maskel), memory mode for full-resolution masks.
-3. Load the recipe prepared for this run:
-   {code(ctx.run_dir / 'maskel_recipe.json')}
-   {spacing}
-4. Run it and save all outputs (skeleton, graph, feature CSVs) into:
-   {code(ctx.run_dir / 'output')}
-5. Press **Mark as done**.
-"""
+def maskel_prepare(ctx):
+    """Copy the recipe into the run folder (the run keeps only this copy, not where it came from) and note which
+    maskel runs it (the git commit, as maskel is installed from GitHub)."""
+    (ctx.run_dir / "maskel_recipe.json").write_text(json.dumps(maskel_recipe(ctx), indent=2), encoding="utf-8")
+    (ctx.run_dir / "maskel_version.txt").write_text(f"{maskel_source()}\n", encoding="utf-8")
 
 
-def maskel_done(run):
-    output = run.path / "output"
-    if not output.is_dir() or not any(output.iterdir()):
-        return f"No outputs in {output}"
+def maskel_tile_shape(ctx):
+    """The tile shape text -> CLI values: [] (no tiling), ['auto'] or one or three whole numbers."""
+    text = (ctx.params.get("tile_shape") or "").replace(",", " ").split()
+    if text == ["auto"] or not text:
+        return text
+    if len(text) not in (1, 3) or not all(t.isdigit() and int(t) > 0 for t in text):
+        raise ValueError("Tile shape: 'auto', one whole number or three (z y x)")
+    return text
+
+
+def maskel_validate(ctx):
+    if maskel_source() is None:
+        return "maskel is not installed: pip install -r requirements.txt"
+    recipe = recipe_path(ctx.params["recipe"])
+    if not recipe.is_absolute() or recipe.suffix.lower() != ".json" or not recipe.is_file():
+        return f"Recipe not found (a .json file): {recipe}"
+    try:
+        from maskel.config import load_pipeline_config
+        load_pipeline_config(recipe)
+    except Exception as error:      # anything maskel would fail on
+        return f"Recipe {recipe.name}: {error}"
+    try:
+        tile = maskel_tile_shape(ctx)
+    except ValueError as error:
+        return str(error)
+    if tile == ["auto"] and ctx.params.get("max_diameter") is None:
+        return "Largest diameter (needed with tile shape 'auto'): a value is needed"
+
+
+def maskel_warnings(ctx):
+    if ctx.inputs.get("mask") is None:
+        return []
+    recipe = recipe_path(ctx.params["recipe"])
+    spacing = json.loads(recipe.read_text(encoding="utf-8")).get("spacing")
+    voxel, source = branch_voxel_size(ctx)
+    if voxel is None:
+        return [f"Neither the mask nor an earlier run on this branch has a voxel size (element_size_um): maskel uses "
+                f"the spacing of the recipe, {spacing}"]
+    warnings = []
+    if source is not None:
+        where = "/".join(source.parts[-3:])        # e.g. 05_gaussian/001_s0-1.2-1.2/smoothed.h5
+        warnings.append(f"The mask has no voxel size; using {voxel} µm (z, y, x) of {where}, earlier on this branch")
+    # The recipe's spacing is replaced by the voxel size; if they differ, the recipe may have been tuned for another
+    # resolution (lengths such as min_spur_length and max_hole_diameter are in µm)
+    if spacing is not None and (len(spacing) != len(voxel)
+                                or any(abs(float(a) - b) > 1e-3 for a, b in zip(spacing, voxel))):
+        warnings.append(f"The recipe {recipe.name} has spacing {[float(v) for v in spacing]}, the mask {voxel} µm "
+                        f"(z, y, x): the run uses the mask's. Check that the recipe's lengths (in µm) suit it")
+    return warnings
+
+
+def maskel_command(ctx):
+    cmd = [sys.executable, "-m", "maskel.cli", "run", "--input", ctx.inputs["mask"], "--dataset", "data",
+           "--config", ctx.run_dir / "maskel_recipe.json", "--out", ctx.run_dir / "output",
+           "--jobs", ctx.params.get("jobs") or 1]
+    tile = maskel_tile_shape(ctx)
+    if tile:
+        cmd += ["--tile-shape", *tile]
+    if ctx.params.get("max_diameter") is not None:
+        cmd += ["--max-diameter", ctx.params["max_diameter"]]
+    return cmd
+
+
+def maskel_label(ctx):
+    """lymphatics for maskel_recipe_lymphatics.json (tiling and jobs do not change the result)."""
+    return recipe_path(ctx.params["recipe"]).stem.removeprefix("maskel_recipe_")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -442,14 +546,27 @@ STEP_LIST = [
                                    "--output", ctx.run_dir / "lcc.h5"),
     ),
     Step(
-        key="maskel", number="9", folder="10_maskel", title="Maskel skeleton", kind="manual", coming_soon=True,
-        summary="Manual: skeleton, graph and features with Maskel in napari",
+        key="maskel", number="9", folder="10_maskel", title="Maskel skeleton", kind="script",
+        summary="Skeleton, graph and features with Maskel",
         inputs=[Input("mask", "Largest component", ["lcc"], "lcc*.h5")],
-        params=[Param("recipe", "Recipe", "choice", "maskel_recipe_lymphatics.json", choices=maskel_recipes)],
-        instructions=maskel_instructions,
+        params=[Param("recipe", "Recipe (.json)", "file", "", suffixes=(".json",), store=False,
+                      help="A maskel config JSON (e.g. saved from napari-maskel or made with 'maskel init'); "
+                           "copied into the run, with the spacing set to the mask's voxel size"),
+                Param("tile_shape", "Tile shape", "str", "auto", optional=True, group="tiling",
+                      help="Empty: the whole image at once. 'auto', or the tile core size in voxels: one number "
+                           "or z y x"),
+                Param("max_diameter", "Largest diameter (µm)", "float", None, min=0, optional=True,
+                      group="tiling", help="Largest structure diameter; needed with tile shape 'auto'"),
+                Param("jobs", "Parallel tiles", "int", 4, min=0, group="tiling",
+                      help="Tiles processed at once (0 = all cores); memory grows by about one tile per job")],
+        outputs=["output/*_voxels_post.h5"],
         prepare=maskel_prepare,
-        check_done=maskel_done,
-        tools=["napari", "folder"],
+        command=maskel_command,
+        label=maskel_label,
+        validate=maskel_validate,
+        warnings=maskel_warnings,
+        fingerprint=maskel_recipe,
+        config_file="maskel_recipe.json",
     ),
 ]
 
@@ -536,6 +653,32 @@ def next_steps(run):
     return STEP_LIST[STEP_INDEX[run.data["step"]] + 1:][:1]
 
 
+def inspect_layers(run):
+    """What the Inspect button opens in napari for a done Maskel run: ([(kind, name, path)], [missing names]).
+
+    The volume is the isotropic one of the branch, or the converted one if resampling was skipped; then the mask
+    Maskel ran on (the largest component) and Maskel's skeleton."""
+    layers, missing = [], []
+    runs = chain(run)
+    volume = None
+    for step_key, pattern, exclude in (("isotropic", "isotropic.h5", None),
+                                       ("convert", "*_channel*.h5", "*_res_*")):
+        found = [r for r in runs if r.data["step"] == step_key and not is_skipped(r)]
+        if found:
+            files = [p for p in sorted(found[-1].path.glob(pattern)) if not (exclude and p.match(exclude))]
+            volume = files[0] if files else None
+            break
+    mask = run.input_paths().get("mask")
+    skeleton = sorted((run.path / "output").glob("*_voxels_post_mask.h5"))
+    for kind, name, path in (("image", "Volume", volume), ("labels", "Mask", mask),
+                             ("labels", "Skeleton", skeleton[0] if skeleton else None)):
+        if path is not None and Path(path).is_file():
+            layers.append((kind, name, Path(path)))
+        else:
+            missing.append(name)
+    return layers, missing
+
+
 def is_skipped(run):
     return bool(run.data.get("skipped"))
 
@@ -620,10 +763,18 @@ def check_inputs(step, chosen):
             return f"Choose an input for '{spec.label}'"
 
 
-def same_run(run, params, chosen, parent):
-    """Was this run made with these parameters from these inputs, continuing this parent?"""
+def same_run(run, params, chosen, parent, ctx=None):
+    """Was this run made with these parameters from these inputs, continuing this parent? For a step with a
+    fingerprint (e.g. the contents of its config), ctx gives the new one to compare."""
     inputs = run.data.get("inputs", {})
-    return (run.params == params and run.parent_path == (parent.rel_path if parent else None)
+    step = run.step
+    if step.fingerprint is not None and ctx is not None:
+        try:
+            if run.data.get("fingerprint") != step.fingerprint(ctx):
+                return False
+        except (OSError, ValueError):       # e.g. the config is not readable: never the same
+            return False
+    return (run.params == step.stored_params(params) and run.parent_path == (parent.rel_path if parent else None)
             and all((inputs.get(name) or {}).get("path") == (option or {}).get("path")
                     and (inputs.get(name) or {}).get("run") == (option or {}).get("run")
                     for name, option in chosen.items()))
@@ -641,14 +792,15 @@ def create_run(sample, step, params, chosen, channel, parent=None):
     inputs = {spec.name: dict(path=(chosen.get(spec.name) or {}).get("path"),
                               run=(chosen.get(spec.name) or {}).get("run"))
               for spec in step.inputs if chosen.get(spec.name)}
-    run = sample.new_run(channel, step.key, label, dict(
-        status=OPEN if step.manual else QUEUED, parent=parent.rel_path if parent else None, params=params,
-        inputs=inputs, results={}, notes=""))
+    data = dict(status=OPEN if step.manual else QUEUED, parent=parent.rel_path if parent else None,
+                params=step.stored_params(params), inputs=inputs, results={}, notes="")
+    if step.fingerprint is not None:
+        data["fingerprint"] = step.fingerprint(ctx)
+    run = sample.new_run(channel, step.key, label, data)
     ctx.run_dir = run.path
-    if step.manual:
-        if step.prepare:
-            step.prepare(ctx)
-    else:
+    if step.prepare:
+        step.prepare(ctx)
+    if not step.manual:
         run.update(command=[str(c) for c in step.command(ctx)], expected_outputs=step.outputs)
     return run
 

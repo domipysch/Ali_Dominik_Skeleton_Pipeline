@@ -443,23 +443,123 @@ def test_runs_of_removed_steps_are_passed_over(sample):
     assert [r.data["step"] for r in chain(threshold)][-2:] == ["crops_viewing", "threshold"]
 
 
-def test_maskel_recipe_spacing(sample, monkeypatch):
+@pytest.fixture
+def recipe(tmp_path):
+    """A maskel recipe somewhere outside the pipeline."""
+    path = tmp_path / "recipes" / "maskel_recipe_lymphatics.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"schema_version": 10, "spacing": VOXEL}))
+    return path
+
+
+def maskel_params(recipe, **changes):
+    return {"recipe": str(recipe), "tile_shape": "auto", "max_diameter": 40.0, "jobs": 4, **changes}
+
+
+def test_maskel_defaults():
+    step = STEPS["maskel"]
+    assert {p.name: p.default for p in step.params} == {"recipe": "", "tile_shape": "auto", "max_diameter": None,
+                                                         "jobs": 4}
+    assert not step.description
+    with pytest.raises(ValueError, match="a value is needed"):      # the recipe must be chosen
+        expand_params(step, {"recipe": "", "tile_shape": "auto", "max_diameter": "", "jobs": "4"})
+
+
+def test_maskel_recipe_spacing(sample, recipe):
     lcc = branch_to(sample, "lcc")
     step = STEPS["maskel"]
-    with pytest.raises(ValueError, match="coming soon"):            # cannot be started for now
-        create_run(sample, step, {"recipe": "maskel_recipe_lymphatics.json"}, chosen_first(sample, step, lcc), 0, lcc)
-    assert not sample.runs("maskel")
-    monkeypatch.setattr(step, "coming_soon", False)
-    run = create_run(sample, step, {"recipe": "maskel_recipe_lymphatics.json"}, chosen_first(sample, step, lcc),
-                     0, lcc)
+    params = maskel_params(recipe, jobs=2)
+    ctx = make_context(sample, step, params, chosen_first(sample, step, lcc), channel=0, parent=lcc)
+    assert step.validate(ctx) is None
+    assert step.warnings(ctx) == []
+    run = create_run(sample, step, params, chosen_first(sample, step, lcc), 0, lcc)
+    assert run.id.endswith("_lymphatics")
     recipe = json.loads((run.path / "maskel_recipe.json").read_text())
     assert recipe["spacing"] == VOXEL
-    assert str(lcc.path / "lcc.h5") in step.instructions(run_context_of(run))
+    assert (run.path / "maskel_version.txt").read_text().strip() != "None"
+    command = run.data["command"]
+    assert command[1:4] == ["-m", "maskel.cli", "run"]
+    assert str(lcc.path / "lcc.h5") in command
+    assert command[command.index("--config") + 1] == str(run.path / "maskel_recipe.json")
+    assert command[command.index("--tile-shape") + 1] == "auto"
+    assert command[command.index("--max-diameter") + 1] == "40.0"
+    assert command[command.index("--jobs") + 1] == "2"
 
 
-def run_context_of(run):
-    from orchestrator.steps import run_context
-    return run_context(run)
+def test_maskel_own_recipe(sample, tmp_path):
+    """Any JSON can be the recipe: it is checked, and stored in the run (with the spacing of the mask)."""
+    lcc = branch_to(sample, "lcc")
+    step = STEPS["maskel"]
+    own = tmp_path / "elsewhere" / "nerves_v2.json"
+    own.parent.mkdir()
+    own.write_text(json.dumps({"schema_version": 10, "spacing": [1, 1, 1], "postprocessing": {"prune_spurs": True}}))
+    run = create_run(sample, step, maskel_params(own), chosen_first(sample, step, lcc), 0, lcc)
+    assert run.id.endswith("_nerves_v2")
+    stored = json.loads((run.path / "maskel_recipe.json").read_text())
+    assert stored["postprocessing"] == {"prune_spurs": True} and stored["spacing"] == VOXEL
+    assert "recipe" not in run.params and str(own) not in (run.path / "run.json").read_text()   # path not kept
+    assert not list(run.path.glob("*source*"))
+
+    # Same settings and recipe contents: the same run, even from another file; other contents: another run
+    chosen = chosen_first(sample, step, lcc)
+    moved = tmp_path / "moved.json"
+    moved.write_text(own.read_text())
+    ctx = make_context(sample, step, maskel_params(moved), chosen, channel=0, parent=lcc)
+    assert same_run(run, maskel_params(moved), chosen, lcc, ctx)
+    moved.write_text(json.dumps({"schema_version": 10, "postprocessing": {"prune_spurs": False}}))
+    assert not same_run(run, maskel_params(moved), chosen, lcc, ctx)
+
+    own.write_text(json.dumps({"schema_version": 9}))
+    ctx = make_context(sample, step, maskel_params(own), chosen_first(sample, step, lcc), channel=0)
+    assert "schema_version" in step.validate(ctx)
+    ctx = make_context(sample, step, maskel_params(tmp_path / "missing.json"),
+                       chosen_first(sample, step, lcc), channel=0)
+    assert "not found" in step.validate(ctx)
+
+
+def test_maskel_voxel_size_from_branch(sample, recipe):
+    """An lcc without element_size_um (e.g. imported after an ilastik prediction made by hand) takes the voxel size of
+    an earlier run on the branch with the same shape."""
+    lcc = branch_to(sample, "lcc")
+    for run in chain(lcc)[1:]:            # all but the conversion lose it
+        for path in run.path.glob("*.h5"):
+            with h5py.File(path, "r+") as f:
+                del f["data"].attrs["element_size_um"]
+    step = STEPS["maskel"]
+    ctx = make_context(sample, step, maskel_params(recipe), chosen_first(sample, step, lcc), channel=0, parent=lcc)
+    assert "converted_channel0.h5" in step.warnings(ctx)[0]
+    run = create_run(sample, step, maskel_params(recipe), chosen_first(sample, step, lcc), 0, lcc)
+    assert json.loads((run.path / "maskel_recipe.json").read_text())["spacing"] == VOXEL
+
+    with h5py.File(chain(lcc)[0].path / "converted_channel0.h5", "r+") as f:
+        del f["data"].attrs["element_size_um"]
+    assert "spacing of the recipe, [3.0, 0.43, 0.43]" in step.warnings(ctx)[0]
+
+
+@pytest.mark.parametrize("spacing, warned", [(VOXEL, False), ([3.0, 0.4302, 0.43], False), (None, False),
+                                             ([3.0, 3.0, 3.0], True), ([0.43, 0.43], True)])
+def test_maskel_spacing_mismatch(sample, tmp_path, spacing, warned):
+    """A recipe whose spacing differs from the mask's voxel size is warned about (the run uses the mask's)."""
+    lcc = branch_to(sample, "lcc")
+    step = STEPS["maskel"]
+    own = tmp_path / "own.json"
+    own.write_text(json.dumps({"schema_version": 10, "spacing": spacing}))
+    ctx = make_context(sample, step, maskel_params(own), chosen_first(sample, step, lcc), channel=0, parent=lcc)
+    warnings = step.warnings(ctx)
+    assert any("own.json has spacing" in w and "the run uses the mask's" in w for w in warnings) == warned
+    assert len(warnings) == int(warned)
+
+
+@pytest.mark.parametrize("tile, diameter, error", [("", None, None), ("128", None, None), ("64 128 128", None, None),
+                                                   ("auto", 30.0, None), ("auto", None, "a value is needed"),
+                                                   ("64 128", None, "Tile shape"), ("big", None, "Tile shape")])
+def test_maskel_validate(sample, recipe, tile, diameter, error):
+    lcc = branch_to(sample, "lcc")
+    step = STEPS["maskel"]
+    params = maskel_params(recipe, tile_shape=tile, max_diameter=diameter)
+    message = step.validate(make_context(sample, step, params, chosen_first(sample, step, lcc), channel=0))
+    assert (message is None) if error is None else (error in message)
+
 
 
 def test_import_results(sample, tmp_path):
@@ -508,3 +608,62 @@ def test_import_results(sample, tmp_path):
     with pytest.raises(ValueError, match="not a file"):
         import_branch(sample, 0, [Item("convert", old / "smooth.h5"), Item("gaussian", old / "missing.h5")])
     assert len(sample.runs(channel=0)) == 1
+
+
+def maskel_done_run(sample, parent, recipe):
+    """A done Maskel run after parent, with its skeleton mask written."""
+    step = STEPS["maskel"]
+    run = create_run(sample, step, maskel_params(recipe), chosen_first(sample, step, parent), 0, parent)
+    (run.path / "output").mkdir()
+    with h5py.File(run.path / "output" / "lcc_voxels_post_mask.h5", "w") as f:
+        f.create_dataset("skeleton", data=np.zeros((4, 4, 4), np.uint8)).attrs["spacing"] = VOXEL
+    run.update(status=DONE)
+    return run
+
+
+def test_inspect_layers_converted(sample, recipe):
+    """Without resampling: the converted volume, the largest component and the skeleton."""
+    from orchestrator.steps import inspect_layers
+    lcc = branch_to(sample, "lcc")
+    run = maskel_done_run(sample, lcc, recipe)
+    layers, missing = inspect_layers(run)
+    assert missing == []
+    assert [(kind, name, path.name) for kind, name, path in layers] == [
+        ("image", "Volume", "converted_channel0.h5"), ("labels", "Mask", "lcc.h5"),
+        ("labels", "Skeleton", "lcc_voxels_post_mask.h5")]
+
+
+def test_inspect_layers_isotropic(sample, recipe):
+    """With resampling: the isotropic volume; a skipped resampling counts as none; a missing skeleton is reported."""
+    from orchestrator.steps import inspect_layers
+    convert = fake_run(sample, "convert", None, "converted_channel0.h5")
+    with h5py.File(convert.path / "converted_channel0_res_2.h5", "w") as f:       # low-res copy: never the volume
+        f.create_dataset("data", data=np.zeros((2, 2, 2), np.uint8))
+    for skipped in (False, True):
+        iso = fake_run(sample, "isotropic", convert, None if skipped else "isotropic.h5")
+        if skipped:
+            iso.update(skipped=True)
+        parent = iso
+        for key, filename in (("crops_training", None), ("ilastik_training", None), ("ilastik_prediction", "prob.h5"),
+                              ("gaussian", "smoothed.h5"), ("crops_viewing", None), ("threshold", "mask.h5"),
+                              ("lcc", "lcc.h5")):
+            parent = fake_run(sample, key, parent, filename)
+        run = maskel_done_run(sample, parent, recipe)
+        layers, missing = inspect_layers(run)
+        assert layers[0][2].name == ("converted_channel0.h5" if skipped else "isotropic.h5")
+        assert missing == []
+    (run.path / "output" / "lcc_voxels_post_mask.h5").unlink()
+    assert inspect_layers(run)[1] == ["Skeleton"]
+
+
+def test_napari_view_helpers(tmp_path):
+    """The launcher finds the image in pipeline and maskel files and their voxel size (no napari window)."""
+    from orchestrator.napari_view import dataset, parse_layer, voxel_size
+    with h5py.File(tmp_path / "a.h5", "w") as f:
+        f.create_dataset("data", data=np.zeros((2, 2, 2), np.uint8)).attrs["element_size_um"] = VOXEL
+    with h5py.File(tmp_path / "b.h5", "w") as f:
+        f.create_dataset("skeleton", data=np.zeros((2, 2, 2), np.uint8)).attrs["spacing"] = [3, 3, 3]
+    with h5py.File(tmp_path / "a.h5") as fa, h5py.File(tmp_path / "b.h5") as fb:
+        assert voxel_size(dataset(fa)) == VOXEL
+        assert dataset(fb).name == "/skeleton" and voxel_size(dataset(fb)) == [3.0, 3.0, 3.0]
+    assert parse_layer(r"Mask=C:\a b\lcc.h5") == ("Mask", r"C:\a b\lcc.h5")

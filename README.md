@@ -4,6 +4,15 @@ Input: reconstructed `.ims` file by Luxendo.
 
 ## GUI (orchestrator)
 
+Setup on a new computer (Python 3.13 or newer; git must be installed, since maskel comes from GitHub):
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+```
+
+Start it with
+
 ```
 python -m orchestrator <project folder>
 ```
@@ -22,8 +31,10 @@ Opens a browser tab (http://127.0.0.1:8080). A new, empty folder becomes a new p
 - set parameters and queue the script steps of a branch (one run at a time); the inputs come from the runs before it
   on the branch. Running a step again with other settings makes another branch; runs never overwrite each other,
 - follow the running job's log and progress under *Queue* (one job at a time),
-- do the manual steps (ilastik training, Maskel) with instructions that show the actual paths, and record their
-  result (`.ilp`, Maskel outputs). Choosing the thresholds is not a step of its own in the GUI: the threshold step
+- do the manual step (ilastik training) with instructions that show the actual paths, and record its result
+  (`.ilp`). Maskel is a script step: it runs `maskel run` with a recipe JSON you choose (copied into the run as
+  `maskel_recipe.json`, the spacing set to the mask's voxel size), tiled, and notes the maskel commit in
+  `maskel_version.txt`. Choosing the thresholds is not a step of its own in the GUI: the threshold step
   shows the crops folder and takes low / high directly (so the GUI numbers the later steps 7 Hysteresis threshold,
   8 Largest connected component, 9 Maskel; their folders keep the names `08_threshold`, ...),
 - import results made outside the GUI (*Import* on the samples page): for one channel of a sample, choose the file or

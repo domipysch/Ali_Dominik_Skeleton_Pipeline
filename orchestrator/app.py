@@ -9,7 +9,7 @@ from .jobs import STARTING, JobQueue, progress
 from .steps import (STEP_INDEX, STEP_LIST, branches, chain, create_run, input_options, is_skipped, next_steps,
                     same_run, skip_run)
 from .store import ACTIVE, CANCELLED, DONE, FAILED, OPEN, QUEUED, RUNNING, format_duration, git_commit
-from .widgets import (STATUS_TEXT, Ctx, NewRunForm, confirm, confirm_ilp_crops, instructions_md, log_view, manual_run_card, open_folder,
+from .widgets import (STATUS_TEXT, Ctx, NewRunForm, confirm, confirm_ilp_crops, inspect_in_napari, instructions_md, log_view, manual_run_card, open_folder,
                       pick_file, run_dialog, run_where, runs_table, short_time, status_pill)
 
 
@@ -437,7 +437,7 @@ def import_dialog():
                         ui.space()
                     if step.optional:
                         fields["skipped"] = ui.checkbox("Skipped").classes("shrink-0")
-                params = [p for p in step.params if p.name not in SKIP_PARAMS] + list(step.results)
+                params = [p for p in step.params if p.store and p.name not in SKIP_PARAMS] + list(step.results)
                 if params:
                     with ui.row().classes("w-full items-start gap-2 pb-2 pl-[264px]"):
                         for param in params:
@@ -648,7 +648,9 @@ def sample_page(sample_id: str, channel: int | None = None, branch: str | None =
 
         @ui.refreshable
         def content():
-            run_tree(Ctx.project.sample(sample_id), channel, state, content.refresh)
+            s = Ctx.project.sample(sample_id)
+            run_tree(s, channel, state, content.refresh)
+            inspect_button(s, channel, state)
 
         def check():
             current = signature()
@@ -658,6 +660,29 @@ def sample_page(sample_id: str, channel: int | None = None, branch: str | None =
 
         content()
         on_version_change(check)
+
+
+def inspect_button(sample, channel, state):
+    """Floating 'Inspect' button (bottom right) once a Maskel run of this channel is done: opens its volume, mask and
+    skeleton in napari. With several, a menu to choose one; the highlighted branch first."""
+    runs = [r for r in sample.runs("maskel", channel) if r.status == DONE]
+    if not runs:
+        return
+    highlighted = state.get("highlight")
+    runs.sort(key=lambda r: (highlighted not in {c.rel_path for c in chain(r)}, r.data.get("created", "")))
+    with ui.page_sticky(position="bottom-right", x_offset=24, y_offset=24):
+        button = ui.button("Inspect").props("rounded unelevated no-caps").classes("px-5 shadow-md")
+        if len(runs) == 1:
+            button.tooltip("Open the volume, the mask and the Maskel skeleton in napari")
+            button.on_click(lambda: inspect_in_napari(runs[0]))
+            return
+        with button, ui.menu().props("anchor='top right' self='bottom right'"):
+            for run in runs:
+                path = " › ".join(r.id for r in chain(run)[1:-1] if r.data["step"] in ("gaussian", "threshold"))
+                with ui.item(on_click=lambda r=run: inspect_in_napari(r)):
+                    with ui.item_section():
+                        ui.item_label(run.id).classes("font-mono")
+                        ui.item_label(path).props("caption").classes("font-mono")
 
 
 # ---------------------------------------------------------------------------------------------------------------------

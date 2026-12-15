@@ -8,6 +8,10 @@ scipy==1.18.1
 tifffile==2026.9.20
 napari[all]>=0.9.0
 napari-h5>=0.0.8
-napari-maskel>=1.3.1
+# Unreleased maskel with tiling, straight from GitHub. Its version is still 2.0.2, like the PyPI release, so an
+# environment that already has maskel (e.g. from napari-maskel) keeps the old one; replace it with
+#   pip install --force-reinstall --no-deps "maskel @ git+https://github.com/bionetslab/maskel.git@play/tiling"
+# (also to pick up new commits of the branch). napari-maskel 1.3.1 does not work with this maskel: leave it out.
+maskel @ git+https://github.com/bionetslab/maskel.git@play/tiling
 nicegui==3.19.0
 pytest>=8.0

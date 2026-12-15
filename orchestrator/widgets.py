@@ -16,7 +16,7 @@ from nicegui import ui
 from . import steps as steps_module
 from .jobs import STARTING, progress, read_log
 from .steps import STEPS, check_inputs, create_run, expand_params, input_options, make_context, run_context, same_run
-from .store import (ACTIVE, CANCELLED, DONE, FAILED, OPEN, QUEUED, RUNNING, format_duration, format_size, now)
+from .store import (ACTIVE, CANCELLED, DONE, FAILED, OPEN, QUEUED, REPO, RUNNING, format_duration, format_size, now)
 
 STATUS_TEXT = {OPEN: "in progress"}
 
@@ -125,6 +125,20 @@ def bring_explorer_to_front(path, timeout=5.0):
 def open_napari(*paths):
     subprocess.Popen([sys.executable, "-m", "napari", *map(str, paths)])
     ui.notify("Starting napari…")
+
+
+def inspect_in_napari(run):
+    """Open the volume, the mask and the skeleton of a done Maskel run in napari (orchestrator/napari_view.py)."""
+    layers, missing = steps_module.inspect_layers(run)
+    if not layers:
+        ui.notify(f"Nothing to open for {run.id}: {', '.join(missing)} not found", type="negative")
+        return
+    args = [arg for kind, name, path in layers for arg in (f"--{kind}", f"{name}={path}")]
+    subprocess.Popen([sys.executable, "-m", "orchestrator.napari_view", *args], cwd=REPO)
+    if missing:
+        ui.notify(f"Starting napari… ({', '.join(missing)} not found)", type="warning")
+    else:
+        ui.notify("Starting napari…")
 
 
 def open_ilastik():
@@ -318,7 +332,8 @@ def describe_params(run):
     if step.manual and run.results:
         return ", ".join(f"{k}={v}" for k, v in run.results.items())
     labels = {p.name: p.name for p in step.params}
-    return ", ".join(f"{labels.get(k, k)}={v}" for k, v in run.params.items() if v not in (None, ""))
+    return ", ".join(f"{labels.get(k, k)}={v}" for k, v in step.stored_params(run.params).items()
+                     if v not in (None, ""))
 
 
 def describe_inputs(run):
@@ -436,6 +451,7 @@ def run_dialog(run, on_change=None):
                 .props("align=left dense active-color=primary indicator-color=primary") as tabs:
             details_tab = ui.tab("Details")
             log_tab = ui.tab("Log") if not step.manual else None
+            config_tab = ui.tab("Config") if step.config_file else None
             files_tab = ui.tab("Files")
         with ui.tab_panels(tabs, value=log_tab if run.status in (RUNNING, STARTING) else details_tab) \
                 .classes("w-full"):
@@ -444,6 +460,9 @@ def run_dialog(run, on_change=None):
             if log_tab is not None:
                 with ui.tab_panel(log_tab):
                     log_view(run)
+            if config_tab is not None:
+                with ui.tab_panel(config_tab):
+                    config_view(run.path / step.config_file)
             with ui.tab_panel(files_tab):
                 run_files(run)
 
@@ -493,6 +512,18 @@ def run_dialog(run, on_change=None):
     dialog.open()
 
 
+def config_view(path):
+    """The config file a run used (e.g. the maskel recipe), as text."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        ui.label(f"No {path.name} in this run (e.g. an imported run)").classes("text-sm text-slate-400")
+        return
+    with ui.column().classes("w-full gap-2 items-stretch"):
+        ui.label(str(path)).classes("font-mono text-xs text-slate-500 break-all")
+        ui.code(text, language="json").classes("w-full max-h-[60vh] overflow-auto")
+
+
 def run_details(run, dialog, on_change):
     step = run.step
     with ui.grid(columns=2).classes("w-full gap-x-10 gap-y-2"):
@@ -500,7 +531,7 @@ def run_details(run, dialog, on_change):
             ui.label("Parameters").classes("label-sm mb-1")
             if step.params:
                 labels = {p.name: p.label for p in step.params}
-                for name, value in run.params.items():
+                for name, value in step.stored_params(run.params).items():
                     key_value(labels.get(name, name), value)
             else:
                 ui.label("none").classes("text-sm text-slate-400")
@@ -691,6 +722,18 @@ class NewRunForm:
         if param.type == "choice":
             field = ui.select(param.options(), label=param.label, value=default,
                               on_change=self.preview).classes("min-w-40")
+        elif param.type == "file":
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                field = ui.input(param.label, value=default or "", on_change=self.preview).classes("min-w-[28rem]")
+
+                async def browse(field=field, param=param):
+                    current = steps_module.recipe_path(field.value) if field.value else None
+                    start = current.parent if current and current.parent.is_dir() else Ctx.project.root
+                    chosen = await pick_file(start, param.suffixes, f"Choose the {param.label.lower()}")
+                    if chosen:
+                        field.value = str(chosen)
+                ui.button(icon="folder_open", on_click=browse).props("flat round dense color=grey-7") \
+                    .tooltip("Browse")
         else:
             text = "" if default is None else f"{default:g}" if isinstance(default, float) else str(default)
             field = ui.input(param.label, value=text, on_change=self.preview) \
@@ -744,7 +787,7 @@ class NewRunForm:
         planned, errors, warnings = self.plan()
         chosen = self.chosen()
         existing = self.existing() if not self.step.manual else []
-        duplicates = [p for p, _ in planned if any(same_run(r, p, chosen, self.parent) for r in existing)]
+        duplicates = [p for p, ctx in planned if any(same_run(r, p, chosen, self.parent, ctx) for r in existing)]
         self.message.clear()
         with self.message:
             for error in dict.fromkeys(errors):
@@ -784,8 +827,8 @@ class NewRunForm:
         # A manual step is never 'the same' as before (another ilastik training gives another result)
         existing = self.existing() if not self.step.manual else []
         made, skipped = [], 0
-        for params, _ in planned:
-            if any(same_run(r, params, chosen, self.parent) for r in existing):     # never compute the same twice
+        for params, ctx in planned:
+            if any(same_run(r, params, chosen, self.parent, ctx) for r in existing):    # never compute the same twice
                 skipped += 1
                 continue
             made.append(create_run(self.sample, self.step, params, chosen, self.channel, self.parent))
