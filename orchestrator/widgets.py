@@ -141,6 +141,24 @@ def inspect_in_napari(run):
         ui.notify("Starting napari…")
 
 
+def open_for_edit(run):
+    """Open the input of a Manual edit run in napari: a mask as labels that can be painted on (loaded into memory),
+    over the volume of the branch; a volume as an image."""
+    source = steps_module.edit_input(run)
+    if source is None or not source.is_file():
+        ui.notify(f"The input is missing: {source}", type="negative")
+        return
+    if run.step.edit_layer == "labels":
+        args = ["--edit", f"Mask={source}"]
+        volume = steps_module.branch_volume(run.parent) if run.parent else None
+        if volume is not None:
+            args = ["--image", f"Volume={volume}"] + args
+    else:
+        args = ["--image", f"Volume={source}"]
+    subprocess.Popen([sys.executable, "-m", "orchestrator.napari_view", *args], cwd=REPO)
+    ui.notify("Starting napari…")
+
+
 def open_ilastik():
     exe = steps_module.find_ilastik()
     if exe is None:
@@ -329,6 +347,8 @@ def confirm(message, ok="Delete", color="negative", width=460):
 
 def describe_params(run):
     step = run.step
+    if step.edit_layer:         # Manual edit: what was done
+        return (run.data.get("notes") or "").strip().splitlines()[0] if (run.data.get("notes") or "").strip() else ""
     if step.manual and run.results:
         return ", ".join(f"{k}={v}" for k, v in run.results.items())
     labels = {p.name: p.name for p in step.params}
@@ -843,9 +863,82 @@ class NewRunForm:
         self.on_created(made)
 
 
+def edit_run_card(run, on_change):
+    """An open Manual edit run: the file to edit (open it in napari), the path of the edited copy, a note."""
+    with ui.element("div").classes("manual-card w-full"):
+        with ui.row().classes("w-full items-center gap-3"):
+            with ui.element("div").classes("step-num manual"):
+                ui.icon("edit", size="16px")
+            with ui.column().classes("gap-0 grow"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.label(f"Run {run.id}").classes("section-title font-mono")
+                    status_pill(run.status)
+                ui.label(f"Started {short_time(run.data.get('created'))}").classes("section-hint")
+            ui.button("Details", on_click=lambda: run_dialog(run, on_change)).props("flat color=grey-8")
+
+        source = steps_module.edit_input(run)
+        ui.label("Input").classes("label-sm mt-3")
+        with ui.row().classes("w-full items-center gap-1 no-wrap code-box"):
+            ui.label(str(source)).classes("font-mono text-xs text-slate-700 break-all grow")
+            copy_button(source)
+            ui.button("Open in napari", on_click=lambda: open_for_edit(run)) \
+                .props("flat dense no-caps color=primary").classes("shrink-0")
+
+        ui.label("Hand-edited copy").classes("label-sm mt-4")
+        with ui.row().classes("w-full items-center gap-2 no-wrap"):
+            edited = ui.input(placeholder=f"Path of the edited copy ({', '.join(steps_module.EDIT_SUFFIXES)})") \
+                .classes("grow").props("dense outlined")
+
+            async def browse():
+                start = Path(edited.value.strip().strip('"')).parent if edited.value.strip() else source.parent
+                chosen = await pick_file(start, steps_module.EDIT_SUFFIXES, "Choose the edited copy")
+                if chosen:
+                    edited.value = str(chosen)
+
+            ui.button(icon="folder_open", on_click=browse).props("flat round color=grey-7").tooltip("Browse")
+        ui.label("Same shape as the input; it is copied into the run folder, the later steps use it")\
+            .classes("section-hint")
+        notes = ui.textarea("What was done", value=run.data.get("notes", "")).classes("w-full mt-3") \
+            .props("autogrow")
+
+        async def mark_done():
+            run.update(notes=notes.value)
+            if edited.value.strip():
+                try:
+                    message = await run_io(steps_module.save_edit, run, edited.value)
+                except (ValueError, OSError) as error:
+                    ui.notify(str(error), type="negative", multi_line=True)
+                    return
+                ui.notify(message)
+            problem = run.step.check_done(run.reload())
+            if problem:
+                ui.notify(problem, type="negative")
+                return
+            run.update(status=DONE, finished=now())
+            Ctx.queue.changed()
+            ui.notify(f"{run.id} done", type="positive")
+            on_change()
+
+        async def discard():
+            if await confirm(f"Discard run **{run.id}** and delete its folder?"):
+                run.delete()
+                Ctx.queue.changed()
+                on_change()
+
+        with ui.row().classes("w-full items-center gap-2 mt-3"):
+            ui.button("Discard", icon="delete_outline", on_click=discard).props("flat color=negative")
+            ui.space()
+            ui.button("Save note", on_click=lambda: (run.update(notes=notes.value), ui.notify("Saved"))) \
+                .props("outline color=grey-8")
+            ui.button("Mark as done", icon="check", color="positive", on_click=mark_done)
+
+
 def manual_run_card(run, on_change):
     """An open manual run: instructions with the real paths, tools, result fields, 'Mark as done'."""
     step = run.step
+    if step.edit_layer:
+        edit_run_card(run, on_change)
+        return
     ctx = run_context(run)
     brief = step.key == "ilastik_training"
     with ui.element("div").classes("manual-card w-full"):

@@ -248,7 +248,7 @@ def test_skip_optional_step(sample):
     skipped = skip_run(sample, STEPS["isotropic"], 0, convert)
     assert is_skipped(skipped) and skipped.status == DONE and skipped.id == "001_skipped"
     assert skip_run(sample, STEPS["isotropic"], 0, convert).id == skipped.id     # skipping twice: the same run
-    assert [s.key for s in next_steps(skipped)] == ["crops_training"]
+    assert [s.key for s in next_steps(skipped)] == ["crops_training", "isotropic_edit"]  # (edits the converted)
     crops = STEPS["crops_training"]
     assert input_options(sample, crops.inputs[0], skipped)[0]["path"].endswith("converted_channel0.h5")
     params = expand_params(crops, {"n_crops": "5", "filetype": "h5", "min_tissue_fraction": "0.7",
@@ -667,3 +667,68 @@ def test_napari_view_helpers(tmp_path):
         assert voxel_size(dataset(fa)) == VOXEL
         assert dataset(fb).name == "/skeleton" and voxel_size(dataset(fb)) == [3.0, 3.0, 3.0]
     assert parse_layer(r"Mask=C:\a b\lcc.h5") == ("Mask", r"C:\a b\lcc.h5")
+
+
+def test_manual_edit_offered(sample):
+    """Manual edit is offered beside the next step after resampling and after the largest component; the next step
+    can continue either the step before or the edit."""
+    convert = fake_run(sample, "convert", None, "converted_channel0.h5")
+    assert [s.key for s in next_steps(convert)] == ["isotropic"]
+    iso = fake_run(sample, "isotropic", convert, "isotropic.h5")
+    assert [s.key for s in next_steps(iso)] == ["crops_training", "isotropic_edit"]
+    edit = fake_run(sample, "isotropic_edit", iso, "isotropic.h5")
+    assert [s.key for s in next_steps(edit)] == ["crops_training"]
+    lcc = branch_to(sample, "lcc")
+    assert [s.key for s in next_steps(lcc)] == ["maskel", "lcc_edit"]
+    assert next_steps(fake_run(sample, "lcc_edit", lcc, status=OPEN)) == []     # not done yet
+
+
+def test_manual_edit_run(sample, tmp_path):
+    """The edited copy (a .tif saved from napari, as int32) is checked against the input and stored in the run under
+    the input's name, in its layout; the later steps then take it as their input."""
+    import tifffile
+    from orchestrator.steps import branch_volume, edit_input, edited_file, save_edit
+    original = np.zeros((4, 4, 4), np.uint8)
+    original[1:3, 1:3, 1:3] = 1
+    lcc = branch_to(sample, "lcc", original)
+    step = STEPS["lcc_edit"]
+    run = create_run(sample, step, {}, chosen_first(sample, step, lcc), 0, lcc)
+    assert run.status == OPEN and edit_input(run) == lcc.path / "lcc.h5"
+    assert "Choose the edited copy" in step.check_done(run)
+
+    edited = original.astype(np.int32)
+    edited[0, 0, 0] = 1                                         # a voxel painted by hand
+    tifffile.imwrite(tmp_path / "wrong.tif", edited[:3], photometric="minisblack")
+    with pytest.raises(ValueError, match="keep the shape"):
+        save_edit(run, tmp_path / "wrong.tif")
+    with pytest.raises(ValueError, match="input itself"):
+        save_edit(run, lcc.path / "lcc.h5")
+    tifffile.imwrite(tmp_path / "edited.tif", edited, photometric="minisblack")
+    save_edit(run, f'"{tmp_path / "edited.tif"}"')              # a pasted path, with quotes
+    with h5py.File(edited_file(run)) as f:
+        assert f["data"].dtype == np.uint8 and list(f["data"].attrs["element_size_um"]) == VOXEL
+        assert np.array_equal(f["data"][()], edited)
+    assert step.check_done(run) is None and (tmp_path / "edited.tif").is_file()      # the user's file stays
+    run.update(status=DONE)
+
+    # A copy saved into the run folder is moved into place
+    run2 = create_run(sample, step, {}, chosen_first(sample, step, lcc), 0, lcc)
+    tifffile.imwrite(run2.path / "mine.tif", edited, photometric="minisblack")
+    save_edit(run2, run2.path / "mine.tif")
+    assert sorted(p.name for p in run2.path.iterdir() if p.name != "run.json") == ["lcc.h5"]
+
+    maskel = STEPS["maskel"]
+    assert input_options(sample, maskel.inputs[0], run)[0]["path"].endswith("09b_manual_edit/" + run.id + "/lcc.h5")
+    assert input_options(sample, maskel.inputs[0], lcc)[0]["path"].endswith(lcc.id + "/lcc.h5")   # without the edit
+
+    # An edited volume is the volume of the later steps (and of Inspect)
+    convert = sample.run(chain(lcc)[0].rel_path)
+    iso_edit = create_run(sample, STEPS["isotropic_edit"], {}, chosen_first(sample, STEPS["isotropic_edit"], convert),
+                          0, convert)
+    assert edit_input(iso_edit).name == "converted_channel0.h5"
+    tifffile.imwrite(tmp_path / "vol.tif", np.full((4, 4, 4), 7, np.uint8), photometric="minisblack")
+    save_edit(iso_edit, tmp_path / "vol.tif")
+    iso_edit.update(status=DONE)
+    crops = STEPS["crops_training"]
+    assert input_options(sample, crops.inputs[0], iso_edit)[0]["run"] == iso_edit.rel_path
+    assert branch_volume(iso_edit) == iso_edit.path / "converted_channel0.h5"

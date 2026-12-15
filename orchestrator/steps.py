@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import h5py
+import numpy as np
 
 from .store import CANCELLED, DONE, FAILED, REPO, SCRIPTS, Run, Sample
 
@@ -118,6 +119,10 @@ class Step:
     once: bool = False              # one run per parent: nothing that changes the result can be set, so a second
                                     # run after the same parent would be the same
     coming_soon: bool = False       # shown in the pipeline, but cannot be started (or imported) yet
+    # A side step (Manual edit): offered with its own '+' after the step before it, but nothing waits for it, the next
+    # step can continue that step directly. When it is done, the later steps take their input from it.
+    extra: bool = False
+    edit_layer: str = ""            # Manual edit: how its input opens in napari, image or labels
     # What the run is made with beyond its stored parameters (e.g. the contents of a copied config): kept in run.json
     # as "fingerprint", so that a run with the same parameters but another config is not taken for the same run
     fingerprint: Callable[[Context], Any] | None = None
@@ -424,10 +429,110 @@ def maskel_label(ctx):
     return recipe_path(ctx.params["recipe"]).stem.removeprefix("maskel_recipe_")
 
 
+EDIT_SUFFIXES = (".h5", ".tif", ".tiff")
+
+
+def edit_input(run):
+    """The file a Manual edit run edits (absolute Path, or None)."""
+    entry = run.data.get("inputs", {}).get("h5") or {}
+    return run.sample.path / entry["path"] if entry.get("path") else None
+
+
+def edited_file(run):
+    """The edited copy in a Manual edit run's folder: it has the input's name, so the later steps find it."""
+    source = edit_input(run)
+    return run.path / source.name if source is not None else None
+
+
+def read_image(path):
+    """An .h5 (its 'data', or its only dataset) or .tif as an array-like with .shape and .dtype: (array, close)."""
+    path = Path(path)
+    if path.suffix.lower() in (".tif", ".tiff"):
+        import tifffile
+        return tifffile.imread(path), lambda: None     # whole (a memory map would keep the file locked on Windows)
+    f = h5py.File(path, "r")
+    if "data" in f:
+        return f["data"], f.close
+    found = [obj for obj in f.values() if isinstance(obj, h5py.Dataset) and obj.ndim >= 2]
+    if len(found) != 1:
+        f.close()
+        raise ValueError(f"{path.name}: expected a dataset 'data' (or a single image), found {len(found)} datasets")
+    return found[0], f.close
+
+
+def save_edit(run, source):
+    """Copy the hand-edited file into the run folder, under the input's name and in the input's layout ('data',
+    chunks, compression, attributes such as element_size_um). Checks that it has the input's shape. Returns a short
+    description of what was done; raises ValueError."""
+    source = recipe_path(source)
+    reference = edit_input(run)
+    if reference is None or not reference.is_file():
+        raise ValueError(f"The input of {run.id} is missing: {reference}")
+    if not source.is_absolute() or not source.is_file():
+        raise ValueError(f"Not a file: {source}")
+    if source.suffix.lower() not in EDIT_SUFFIXES:
+        raise ValueError(f"Needs a {', '.join(EDIT_SUFFIXES)} file, not {source.name}")
+    target = edited_file(run)
+    if source.resolve() == reference.resolve():
+        raise ValueError("That is the input itself: choose the edited copy")
+    with h5py.File(reference, "r") as f:
+        ref = f["data"]
+        shape, dtype, chunks, attrs = ref.shape, ref.dtype, ref.chunks, dict(ref.attrs)
+        compression, level = ref.compression, ref.compression_opts
+    data, close = read_image(source)
+    part = target.with_name(target.name + ".part")
+    try:
+        if tuple(data.shape) != tuple(shape):
+            raise ValueError(f"{source.name} has shape {tuple(data.shape)}, the input {tuple(shape)} (z, y, x): "
+                             f"an edit must keep the shape")
+        # napari saves labels as int32 and the like: back to the input's type if the values fit into it
+        out_dtype = data.dtype
+        if data.dtype != dtype and dtype.kind in "uib" and data.dtype.kind in "uib":
+            top = 1 if dtype.kind == "b" else int(np.iinfo(dtype).max)
+            if all(int(data[z:z + 32].max()) <= top and int(data[z:z + 32].min()) >= 0
+                   for z in range(0, shape[0], 32)):
+                out_dtype = dtype
+        step = chunks[0] if chunks else 32
+        with h5py.File(part, "w") as f:
+            out = f.create_dataset("data", shape=shape, dtype=out_dtype, chunks=chunks or True,
+                                   compression=compression or "gzip", compression_opts=level)
+            source_attrs = dict(getattr(data, "attrs", {}))
+            out.attrs.update(attrs)                     # e.g. element_size_um of the input
+            out.attrs.update({k: v for k, v in source_attrs.items() if k != "DIMENSION_LIST"})
+            for z in range(0, shape[0], step):
+                out[z:z + step] = data[z:z + step]
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        close()
+    part.replace(target)
+    # A copy the user saved into the run folder itself is not needed twice
+    if source.parent.resolve() == run.path.resolve() and source.resolve() != target.resolve():
+        source.unlink()
+    return f"Copied {source.name} into the run as {target.name}"
+
+
+def edit_done(run):
+    target = edited_file(run)
+    if target is None or not target.is_file():
+        return "Choose the edited copy first: it is copied into the run folder"
+
+
+def edit_step(key, number, folder, what, steps, pattern, exclude, layer):
+    return Step(
+        key=key, number=number, folder=folder, title="Manual edit", kind="manual", extra=True, edit_layer=layer,
+        summary=f"Optional: fix the {what} by hand (e.g. in napari); the later steps use the edited copy",
+        inputs=[Input("h5", what.capitalize(), steps, pattern, exclude=exclude)],
+        check_done=edit_done,
+    )
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The registry, in pipeline order
 
 ims_input = Input("ims", "Imaris file", kind="ims")
+VOLUME_STEPS = ["convert", "isotropic", "isotropic_edit"]       # the nearest of these on the branch is the volume
 
 STEP_LIST = [
     Step(
@@ -455,11 +560,13 @@ STEP_LIST = [
         command=lambda ctx: script("01b_downsample_isotropic.py", "--input", ctx.inputs["h5"], "--ims",
                                    ctx.inputs["ims"], "--output", ctx.run_dir / "isotropic.h5"),
     ),
+    edit_step("isotropic_edit", "1c", "01c_manual_edit", "volume", ["convert", "isotropic"], "*.h5", "*_res_*",
+              "image"),
     Step(
         key="crops_training", number="2", folder="02_crops_training", title="Crops for ilastik training",
         kind="script", script="02_generate_crops.py",
         summary="Random crops from the tissue region, for training ilastik",
-        inputs=[Input("h5", "Volume", ["convert", "isotropic"], "*.h5", exclude="*_res_*"), ims_input],
+        inputs=[Input("h5", "Volume", VOLUME_STEPS, "*.h5", exclude="*_res_*"), ims_input],
         params=[Param("n_crops", "Number of crops", "int", 5, min=1, max=100),
                 Param("filetype", "File type", "choice", "h5", choices=["h5", "tif"]),
                 tissue_param(),
@@ -482,7 +589,7 @@ STEP_LIST = [
         key="ilastik_prediction", number="4", folder="04_ilastik_prediction", title="ilastik prediction",
         kind="script", script="03_run_ilastik_headless.py", once=True,
         summary="Run the trained classifier headless on the whole volume",
-        inputs=[Input("h5", "Volume", ["convert", "isotropic"], "*.h5", exclude="*_res_*"),
+        inputs=[Input("h5", "Volume", VOLUME_STEPS, "*.h5", exclude="*_res_*"),
                 Input("project", "Trained project", ["ilastik_training"], "*.ilp")],
         params=[Param("ilastik", "ilastik.exe (empty: newest in C:\\Program Files)", "str", "", optional=True)],
         outputs=["prob.h5"],
@@ -545,10 +652,11 @@ STEP_LIST = [
         command=lambda ctx: script("06_select_lcc.py", "--input", ctx.inputs["mask"],
                                    "--output", ctx.run_dir / "lcc.h5"),
     ),
+    edit_step("lcc_edit", "8b", "09b_manual_edit", "mask", ["lcc"], "lcc*.h5", None, "labels"),
     Step(
         key="maskel", number="9", folder="10_maskel", title="Maskel skeleton", kind="script",
         summary="Skeleton, graph and features with Maskel",
-        inputs=[Input("mask", "Largest component", ["lcc"], "lcc*.h5")],
+        inputs=[Input("mask", "Largest component", ["lcc", "lcc_edit"], "lcc*.h5")],
         params=[Param("recipe", "Recipe (.json)", "file", "", suffixes=(".json",), store=False,
                       help="A maskel config JSON (e.g. saved from napari-maskel or made with 'maskel init'); "
                            "copied into the run, with the spacing set to the mask's voxel size"),
@@ -641,7 +749,8 @@ def branches(sample, channel, runs=None):
 
 
 def next_steps(run):
-    """The step that can continue a branch ending in this run (None: the start of a channel), as a list.
+    """The steps that can continue a branch ending in this run (None: the start of a channel): the next step, then
+    the side steps (Manual edit) right after this one, which it can pass over.
 
     Nothing until the run is done. An optional step is not passed over: it is run or skipped (see skip_run), an
     explicit decision that stays on the branch.
@@ -650,7 +759,9 @@ def next_steps(run):
         return STEP_LIST[:1]
     if run.status != DONE:
         return []
-    return STEP_LIST[STEP_INDEX[run.data["step"]] + 1:][:1]
+    later = STEP_LIST[STEP_INDEX[run.data["step"]] + 1:]
+    extras = list(itertools.takewhile(lambda step: step.extra, later))
+    return later[len(extras):][:1] + extras
 
 
 def inspect_layers(run):
@@ -659,15 +770,7 @@ def inspect_layers(run):
     The volume is the isotropic one of the branch, or the converted one if resampling was skipped; then the mask
     Maskel ran on (the largest component) and Maskel's skeleton."""
     layers, missing = [], []
-    runs = chain(run)
-    volume = None
-    for step_key, pattern, exclude in (("isotropic", "isotropic.h5", None),
-                                       ("convert", "*_channel*.h5", "*_res_*")):
-        found = [r for r in runs if r.data["step"] == step_key and not is_skipped(r)]
-        if found:
-            files = [p for p in sorted(found[-1].path.glob(pattern)) if not (exclude and p.match(exclude))]
-            volume = files[0] if files else None
-            break
+    volume = branch_volume(run)
     mask = run.input_paths().get("mask")
     skeleton = sorted((run.path / "output").glob("*_voxels_post_mask.h5"))
     for kind, name, path in (("image", "Volume", volume), ("labels", "Mask", mask),
@@ -677,6 +780,16 @@ def inspect_layers(run):
         else:
             missing.append(name)
     return layers, missing
+
+
+def branch_volume(run):
+    """The volume of the branch up to this run: the nearest converted / isotropic / hand-edited one (None if none)."""
+    source = next((r for r in reversed(chain(run)) if r.data["step"] in VOLUME_STEPS and not is_skipped(r)
+                   and r.status == DONE), None)
+    if source is None:
+        return None
+    files = [p for p in sorted(source.path.glob("*.h5")) if not p.match("*_res_*")]
+    return files[0] if files else None
 
 
 def is_skipped(run):

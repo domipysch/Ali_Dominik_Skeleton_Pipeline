@@ -127,7 +127,7 @@ body { background: var(--bg); color: var(--text);
 /* a new run is not a run yet: its line is dashed */
 .tree li.add-li::before, .tree li.add-li::after { border-top-style: dashed; border-left-style: dashed; }
 
-.tree-node { width: 230px; text-align: left; background: var(--surface); border: 1px solid var(--border);
+.tree-node { width: 290px; text-align: left; background: var(--surface); border: 1px solid var(--border);
              border-radius: 12px; padding: 10px 12px; cursor: pointer; box-shadow: 0 1px 2px rgba(15,23,42,.05);
              transition: border-color .15s, box-shadow .15s; display: flex; flex-direction: column; gap: 2px; }
 .tree-node:hover { border-color: #bfdbfe; box-shadow: 0 2px 8px rgba(37,99,235,.10); }
@@ -142,7 +142,7 @@ body { background: var(--bg); color: var(--text);
             font-family: "JetBrains Mono", monospace; }
 .node-num.done { background: #ecfdf5; color: #047857; }
 .node-num.manual { background: #fffbeb; color: #b45309; }
-.tree-add { width: 230px; border: 1.5px dashed #cbd5e1; border-radius: 12px; padding: 10px 12px;
+.tree-add { width: 290px; border: 1.5px dashed #cbd5e1; border-radius: 12px; padding: 10px 12px;
             display: flex; flex-direction: column; gap: 6px; text-align: left; background: rgba(255,255,255,.6); }
 .tree-add.small { width: auto; padding: 4px; border-radius: 9999px; }
 /* the '+' beside a single child (so the child stays right below its parent) */
@@ -153,6 +153,8 @@ body { background: var(--bg); color: var(--text);
 .tree-add.next { width: auto; flex-direction: row; align-items: center; gap: 4px; padding: 4px 14px 4px 4px;
                  border-radius: 9999px; cursor: pointer; white-space: nowrap; }
 .tree-add.next:hover { border-color: #93c5fd; }
+/* a side step (Manual edit) that can be passed over: quieter than the next step */
+.tree-add.next.extra { background: transparent; color: #64748b; }
 /* a step that cannot be started yet: no '+', not clickable */
 .tree-add.next.soon { cursor: default; padding: 6px 6px 6px 14px; gap: 8px; }
 .tree-add.next.soon:hover { border-color: #cbd5e1; }

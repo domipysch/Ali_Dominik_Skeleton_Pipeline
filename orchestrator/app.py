@@ -209,6 +209,7 @@ def dialog_title(title, subtitle=None):
 
 
 SKIP_CHANNEL = "__skip__"      # in a channel's structure select: do not process this channel for now
+IMPORT_STEPS = [step for step in STEP_LIST if not step.extra]   # Manual edits are made in the GUI, not imported
 
 
 def channel_structures(selects):
@@ -398,7 +399,7 @@ def import_dialog():
             channel_select = ui.select({}, label="Channel").classes("w-96")
 
         with ui.column().classes("w-full gap-0 code-box"):
-            for step in STEP_LIST:
+            for step in IMPORT_STEPS:
                 target = TARGETS[step.key]
                 fields = dict(source=None, skipped=None, params={}, results={})
                 rows[step.key] = fields
@@ -494,7 +495,7 @@ def import_dialog():
         def items():
             """The steps to import, from the fields. Raises ValueError for a wrong value."""
             out = []
-            for step in STEP_LIST:
+            for step in IMPORT_STEPS:
                 fields = rows[step.key]
                 text = (fields["source"].value or "").strip().strip('"') if fields["source"] is not None else ""
                 skipped = bool(fields["skipped"] and fields["skipped"].value)
@@ -717,19 +718,7 @@ def run_tree(sample, channel, state, refresh):
 
     def branches_below(parent):
         items = children.get(parent.rel_path if parent else None, [])
-        addable = next_steps(parent)        # nothing while the parent is not done
-        # An optional step has only two choices: once it is both skipped and run here, there is nothing left to add
-        if addable and addable[0].optional:
-            mine = [r for r in items if r.data["step"] == addable[0].key and r.status not in (FAILED, CANCELLED)]
-            if any(is_skipped(r) for r in mine) and any(not is_skipped(r) for r in mine):
-                addable = []
-        # A step that is coming soon: shown as the next step, but no second '+' beside runs made before
-        if addable and addable[0].coming_soon and any(r.data["step"] == addable[0].key for r in items):
-            addable = []
-        # A step without settings that change its result (ilastik prediction, largest component): one run is enough
-        if addable and addable[0].once:
-            if any(r.data["step"] == addable[0].key and r.status not in (FAILED, CANCELLED) for r in items):
-                addable = []
+        addable = [step for step in next_steps(parent) if can_add(step, items)]   # none while parent is not done
         if not items and not addable:
             return
         with ui.element("ul"):
@@ -747,9 +736,14 @@ def run_tree(sample, channel, state, refresh):
                 with ui.element("li"):
                     run_node(run, run.rel_path in highlight, changed)
                     branches_below(run)
-            if addable:
+            if addable and items:
                 with ui.element("li").classes("add-li"):
-                    add_node(sample, channel, parent, addable, bool(items), made)
+                    add_node(sample, channel, parent, addable, True, made)
+            elif addable:
+                # Nothing continues the parent yet: the next step, and beside it each side step (Manual edit)
+                for step in addable:
+                    with ui.element("li").classes("add-li"):
+                        add_node(sample, channel, parent, [step], False, made)
 
     with ui.element("div").classes("tree-scroll w-full"):
         with ui.element("div").classes("tree"):
@@ -757,6 +751,19 @@ def run_tree(sample, channel, state, refresh):
                 with ui.element("li"):
                     root_node(sample, channel)
                     branches_below(None)
+
+
+def can_add(step, items):
+    """Can another run of this step continue the parent whose runs are `items`?"""
+    mine = [r for r in items if r.data["step"] == step.key and r.status not in (FAILED, CANCELLED)]
+    # An optional step has only two choices: once it is both skipped and run here, there is nothing left to add
+    if step.optional and any(is_skipped(r) for r in mine) and any(not is_skipped(r) for r in mine):
+        return False
+    # A step that is coming soon: shown as the next step, but no second '+' beside runs made before
+    if step.coming_soon and any(r.data["step"] == step.key for r in items):
+        return False
+    # A step without settings that change its result (ilastik prediction, largest component): one run is enough
+    return not (step.once and mine)
 
 
 def root_node(sample, channel):
@@ -817,6 +824,15 @@ def run_node(run, highlighted, changed):
 def add_node(sample, channel, parent, addable, has_children, made):
     """Start a run that continues `parent`: the next step, or (next to existing runs) another branch."""
     def start(step):
+        if step.extra:
+            # Manual edit: nothing to set, the run starts at once (its card asks for the edited copy)
+            chosen = {spec.name: (input_options(sample, spec, parent) or [None])[0] for spec in step.inputs}
+            missing = [spec.label for spec in step.inputs if not chosen[spec.name]]
+            if missing:
+                ui.notify(f"No '{missing[0]}' on this branch", type="negative")
+                return
+            made([create_run(sample, step, {}, chosen, channel, parent)])
+            return
         new_run_dialog(sample, channel, step, parent, made)
 
     if not has_children:
@@ -827,9 +843,10 @@ def add_node(sample, channel, parent, addable, has_children, made):
                 ui.label(f"Next: {step.number} · {step.title}").classes("label-sm")
                 ui.label("Coming soon").classes("soon-badge")
             return
-        with ui.element("div").classes("tree-add next").on("click", lambda: start(step)):
+        with ui.element("div").classes("tree-add next" + (" extra" if step.extra else "")) \
+                .on("click", lambda: start(step)):
             ui.button(icon="add").props("round flat dense color=primary")
-            ui.label(f"Next: {step.number} · {step.title}").classes("label-sm")
+            ui.label(f"{'Optional' if step.extra else 'Next'}: {step.number} · {step.title}").classes("label-sm")
         return
     # Next to existing runs: a small '+' for another run with other settings (a new branch)
     with ui.element("div").classes("tree-add small"):
@@ -840,7 +857,8 @@ def add_node(sample, channel, parent, addable, has_children, made):
             else:
                 with ui.menu():
                     for step in addable:
-                        ui.menu_item(f"{step.number} · {step.title}", on_click=lambda s=step: start(s))
+                        ui.menu_item(f"{step.number} · {step.title}" + (" (optional)" if step.extra else ""),
+                                     on_click=lambda s=step: start(s))
 
 
 def manual_dialog(run, on_change):

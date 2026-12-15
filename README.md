@@ -37,6 +37,10 @@ Opens a browser tab (http://127.0.0.1:8080). A new, empty folder becomes a new p
   `maskel_version.txt`. Choosing the thresholds is not a step of its own in the GUI: the threshold step
   shows the crops folder and takes low / high directly (so the GUI numbers the later steps 7 Hysteresis threshold,
   8 Largest connected component, 9 Maskel; their folders keep the names `08_threshold`, ...),
+- optionally fix the volume (after resampling, step 1c) or the largest component (step 8b) by hand: a *Manual edit*
+  run shows its input with a button to open it in napari (the mask as a layer you can paint on); you give the path of
+  the edited copy (`.h5` or `.tif`, same shape) and a note. The copy is stored in the run folder
+  (`01c_manual_edit`, `09b_manual_edit`) under the input's name, and the later steps on that branch use it,
 - import results made outside the GUI (*Import* on the samples page): for one channel of a sample, choose the file or
   folder each step produced (and its parameters, if known). They are copied or moved into new run folders under the
   names the later steps expect, as finished runs of a new branch (marked as imported, without log or command).
