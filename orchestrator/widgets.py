@@ -881,8 +881,10 @@ def edit_run_card(run, on_change):
         with ui.row().classes("w-full items-center gap-1 no-wrap code-box"):
             ui.label(str(source)).classes("font-mono text-xs text-slate-700 break-all grow")
             copy_button(source)
-            ui.button("Open in napari", on_click=lambda: open_for_edit(run)) \
-                .props("flat dense no-caps color=primary").classes("shrink-0")
+            ui.button(icon="folder_open", on_click=lambda: open_folder(source.parent)) \
+                .props("flat dense round size=sm color=grey-7").tooltip("Open folder")
+            ui.button(icon="visibility", on_click=lambda: open_for_edit(run)) \
+                .props("flat dense round size=sm color=grey-7").tooltip("Open in napari")
 
         ui.label("Hand-edited copy").classes("label-sm mt-4")
         with ui.row().classes("w-full items-center gap-2 no-wrap"):
